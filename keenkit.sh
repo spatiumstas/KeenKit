@@ -16,13 +16,13 @@ CONFIG_FILE="$OPT_DIR/etc/$REPO.conf"
 STORAGE_DIR="/storage"
 FS_MOUNTED=false
 unset UPDATE_FILE
-SCRIPT_VERSION="2.10"
+SCRIPT_VERSION="2.10.1"
 MIN_RAM_SIZE="256"
 MIN_RAM_SIZE_AARCH64="512"
 DATE=$(date +%Y-%m-%d_%H-%M)
 
 print_menu() {
-  local version_info system_info ndss_info
+  local menu_info system_info ndss_info interface_info mobile_info media_info mws_info
 
   printf "\033c"
   printf "${CYAN}"
@@ -34,22 +34,34 @@ print_menu() {
 /_/ |_\___/\___/_/ /_/_/ |_/_/\__/
 
 EOF
-  version_info=$(rci_request "show/version")
-  system_info=$(rci_request "show/system")
-  ndss_info=$(rci_request "show/ndss")
+  menu_info=$(rci_parse '[
+    {"show":{"system":{}}},
+    {"show":{"ndss":{}}},
+    {"show":{"interface":{}}},
+    {"show":{"sc":{"interface":{"trait":"Mobile"}}}},
+    {"show":{"media":{}}},
+    {"show":{"mws":{"member":{}}}}
+  ]') || return 1
+  system_info=$(json_get_value "$menu_info" '.[0].show.system')
+  MEMTOTAL=$(json_get_value "$system_info" '.memtotal')
+  ndss_info=$(json_get_value "$menu_info" '.[1].show.ndss')
+  interface_info=$(json_get_value "$menu_info" '.[2].show.interface')
+  mobile_info=$(json_get_value "$menu_info" '.[3].show.sc.interface')
+  media_info=$(json_get_value "$menu_info" '.[4].show.media')
+  mws_info=$(json_get_value "$menu_info" '.[5].show.mws.member')
   arch="$(get_architecture)"
-  printf "${CYAN}Model:      ${NC}%s\n" "$(get_device "$version_info") ($(get_hw_id "$version_info")) | $(get_fw_version "$version_info") (slot: "$(get_boot_current)")$(get_ndm_storage && printf ' | Single')"
-  printf "${CYAN}CPU:        ${NC}%s\n" "$(get_cpu_model)($arch)$(get_temperatures)"
+  printf "${CYAN}Model:      ${NC}%s\n" "$(get_device) ($(get_hw_id)) | $(get_fw_version) (slot: "$(get_boot_current)")$(get_ndm_storage && printf ' | Single')"
+  printf "${CYAN}CPU:        ${NC}%s\n" "$(get_cpu_model)($arch)$(get_temperatures "$interface_info")"
   if get_bootloader_info=$(get_bootloader_version); [ -n "$get_bootloader_info" ]; then
     printf "${CYAN}Bootloader: ${NC}%s\n" "$get_bootloader_info"
   fi
-  if get_modem_info=$(get_modem); [ -n "$get_modem_info" ]; then
+  if get_modem_info=$(get_modem "$interface_info" "$mobile_info"); [ -n "$get_modem_info" ]; then
     printf "${CYAN}Modems:     ${NC}%s\n" "$get_modem_info"
   fi
   printf "${CYAN}RAM:        ${NC}%s\n" "$(get_ram_usage "$system_info")"
-  printf "${CYAN}OPKG:       ${NC}%s\n" "$(get_opkg_storage)"
+  printf "${CYAN}OPKG:       ${NC}%s\n" "$(get_opkg_storage "$media_info")"
   printf "${CYAN}Uptime:     ${NC}%s\n" "$(get_uptime "$system_info")"
-  if get_repeaters_info=$(get_mws_members); [ -n "$get_repeaters_info" ]; then
+  if get_repeaters_info=$(get_mws_members "$mws_info"); [ -n "$get_repeaters_info" ]; then
     printf "${CYAN}Repeaters:  ${NC}"
     printf "%b\n" "$get_repeaters_info"
   fi
@@ -75,7 +87,7 @@ EOF
 
 main_menu() {
   while true; do
-    print_menu
+    print_menu || return 1
     if ! read -r -p "Select action: " choice; then
       echo ""
       exit 0
@@ -244,15 +256,36 @@ check_update() {
 }
 
 get_device() {
-  json_get_value "${1:-$(rci_request "show/version")}" '.device'
+  json_get_value "$VERSION_INFO" '.device'
 }
 
 get_fw_version() {
-  json_get_value "${1:-$(rci_request "show/version")}" '.title'
+  json_get_value "$VERSION_INFO" '.title'
+}
+
+get_fw_release() {
+  json_get_value "$VERSION_INFO" '.release'
+}
+
+get_fw_channel() {
+  json_get_value "$VERSION_INFO" '.sandbox'
 }
 
 get_hw_id() {
-  json_get_value "${1:-$(rci_request "show/version")}" '.hw_id'
+  json_get_value "$VERSION_INFO" '.hw_id'
+}
+
+get_hw_type() {
+  json_get_value "$VERSION_INFO" '.hw_type'
+}
+
+get_timestamp() {
+  ensure_jq || return 1
+  jq -nr '
+    (now * 1000 | floor) as $ms
+    | ($ms / 1000 | floor | strftime("%Y-%m-%dT%H-%M-%S")) + "." +
+      ("00" + ($ms % 1000 | tostring))[-3:] + "Z"
+  '
 }
 
 format_uptime_seconds() {
@@ -280,7 +313,7 @@ get_uptime() {
 }
 
 get_mws_members() {
-  local mws_json=$(rci_request "show/mws/member")
+  local mws_json="$1"
   local result=""
 
   if [ -z "$mws_json" ] || ! echo "$mws_json" | grep -q '^\['; then
@@ -353,12 +386,14 @@ format_size() {
 }
 
 get_opkg_storage() {
-  local opkg_label usage free total used
+  local usage free total used
 
-  opkg_label=$(json_get_value "$(rci_request "show/sc/opkg/disk")" '.disk | rtrimstr("/") | rtrimstr(":")')
-  [ -n "$opkg_label" ] || return
-
-  usage=$(get_ls_usage "${opkg_label}:" "$opkg_label")
+  usage=$(json_get_value "$1" '
+    first(.. | objects
+      | select((.["used-by"]? // [] | index("opkg")) != null)
+      | select(.free != null and .total != null))
+    | [.free, .total] | @tsv
+  ')
   [ -n "$usage" ] || return
 
   IFS=$(printf '\t') read -r free total <<EOF
@@ -391,10 +426,7 @@ EOF
 }
 
 get_ram_size() {
-  local system_info="${1:-$(rci_request "show/system")}"
-  local memtotal
-  memtotal=$(json_get_value "$system_info" '.memtotal')
-  echo "$memtotal" | awk '{print int($1 / 1024)}' 2>/dev/null
+  echo "$MEMTOTAL" | awk '{print int($1 / 1024)}' 2>/dev/null
 }
 
 get_boot_current() {
@@ -487,7 +519,7 @@ copy_dual_config() {
     ;;
   esac
 
-  print_message "Copying the configuration: Config_$current_slot → Config_$new_slot" "$CYAN"
+  print_message "Copying configuration: Config_$current_slot → Config_$new_slot" "$CYAN"
   run_dd if="$src_dev" of="$dst_dev"
 }
 
@@ -524,7 +556,7 @@ switch_boot_slot() {
   print_message "Switching slots $current_slot on $new_slot" "$CYAN"
 
   if change_boot_slot; then
-    print_message "Slot successfully switched to $new_slot. A restart is required to apply." "$GREEN"
+    print_message "The slot has been successfully switched to $new_slot. A restart is required to apply the changes." "$GREEN"
     read -p "Restart the router? (y/n) " reboot_ans
     reboot_ans=$(echo "$reboot_ans" | tr -d ' \n\r')
     case "$reboot_ans" in
@@ -558,11 +590,11 @@ get_architecture() {
 }
 
 get_radio_temp() {
-  json_get_value "${2:-$(rci_request "show/interface")}" ".[\"$1\"].temperature"
+  json_get_value "${2-$(rci_request "show/interface")}" ".[\"$1\"].temperature"
 }
 
 get_temperatures() {
-  local interface_info="$1"
+  local interface_info="${1-$(rci_request "show/interface")}"
 
   temp_2=$(get_radio_temp WifiMaster0 "$interface_info")
   temp_5=$(get_radio_temp WifiMaster1 "$interface_info")
@@ -610,20 +642,19 @@ get_cpu_model() {
 }
 
 get_modem() {
+  local interface_info="$1"
   local interfaces iface modem_line result
 
   ensure_jq || return 0
-  interfaces=$(rci_parse '[{"show":{"sc":{"interface":{"trait":"Mobile"}}}}]' | jq -r '
-    (if type == "array" then .[0] else . end)
-    | (.interface // .show.sc.interface // {})
-    | keys[]?
-  ' 2>/dev/null)
+  interfaces=$(json_get_value "$2" 'keys[]?')
   [ -n "$interfaces" ] || return
 
   result=""
   for iface in $interfaces; do
-    modem_line=$(rci_request "show/interface/$iface" | jq -r '
-      select((.plugged // "") != "no")
+    modem_line=$(printf '%s\n' "$interface_info" | jq -r --arg iface "$iface" '
+      .[$iface]
+      | select(type == "object" and length > 0)
+      | select((.plugged // "") != "no")
       | (
             ([.ati.model, .product, .description, .id, ""] | map(select(. != null and . != "")) | .[0]) as $name
           | (.operator // "") as $operator
@@ -921,9 +952,16 @@ backup_config() {
       if [ -n "$selected_drive" ]; then
         local device_uuid=$(echo "$selected_drive" | awk -F'/' '{print $NF}')
         local folder_path="$device_uuid:/backup$DATE"
-        local backup_file="$folder_path/$(get_hw_id)_$(get_fw_version)_startup-config.txt"
+        local hw_id=$(get_hw_id)
+        local channel=$(get_fw_channel)
+        local release=$(get_fw_release)
+        local hw_type=$(get_hw_type)
+        [ -n "$hw_id" ] && [ -n "$channel" ] && [ -n "$release" ] && [ -n "$hw_type" ] || return 1
+        local timestamp
+        timestamp=$(get_timestamp) || return 1
+        local backup_file="$folder_path/${hw_id}_${channel}_${release}_${hw_type}_startup-config_$timestamp.txt"
         mkdir "$selected_drive/backup$DATE" || return 1
-        rci_parse "copy startup-config $backup_file" >/dev/null 2>&1
+        rci_parse "copy startup-config \"$backup_file\"" >/dev/null
 
         if [ $? -eq 0 ]; then
           print_message "Startup-config saved in $backup_file" "$GREEN"
@@ -1052,7 +1090,8 @@ save_ota_domain() {
 ota_request() {
   local url="$1"
   shift
-  if ! curl -fLsS --basic --max-time 7 "$url" "$@"; then
+  if ! curl -fLsS --basic --connect-timeout 10 \
+    --max-time 15 "$url" "$@"; then
     print_message "Failed to Upload: $url" "$RED" >&2
     return 1
   fi
@@ -1194,7 +1233,7 @@ ota_update() {
     echo ""
     show_progress "$total_size" "$DOWNLOAD_PATH/$FILE" &
     progress_pid=$!
-    if ! ota_request "$file_url" --output "$DOWNLOAD_PATH/$FILE"; then
+    if ! ota_request "$file_url" --max-time 0 --speed-time 30 --output "$DOWNLOAD_PATH/$FILE"; then
       kill "$progress_pid" 2>/dev/null
       wait "$progress_pid" 2>/dev/null
       rm -f "$DOWNLOAD_PATH/$FILE"
@@ -1367,7 +1406,7 @@ update_firmware_block() {
     local ram_size=$(get_ram_size)
     if [ "$ram_size" -lt "$MIN_RAM_SIZE_AARCH64" ]; then
       print_message "Insufficient RAM ($ram_size MB)" "$RED"
-      read -p "An update via the bootloader is recommended. Continue? (y/n) " confirm
+      read -p "Updating via the bootloader is recommended. Continue? (y/n) " confirm
       confirm=$(echo "$confirm" | tr -d ' \n\r')
       case "$confirm" in
       y | Y) ;;
@@ -1403,7 +1442,7 @@ firmware_manual_update() {
     selected_drive="$STORAGE_DIR"
     use_mount=true
   else
-    select_drive "Select the drive with the update file:" || return 1
+    select_drive "Select the drive with the update file on it:" || return 1
     use_mount=false
   fi
 
@@ -1552,7 +1591,7 @@ backup_entware() {
 
 rewrite_block() {
   get_host || return 1
-  select_drive "Select a drive with the file stored on it:" || return 1
+  select_drive "Select the drive with the file stored on it:" || return 1
   files=$(find_files "$selected_drive" "60k")
   count=$(echo "$files" | wc -l)
   if [ -z "$files" ]; then
@@ -1588,7 +1627,7 @@ rewrite_block() {
     fi
 
     if [ "$selected_mtd" = "U-Boot" ]; then
-      print_message "Warning! Overwriting the bootloader is a dangerous procedure and may cause the device to malfunction.!" "$RED"
+      print_message "Warning! Flashing the bootloader is a dangerous procedure and may cause the device to malfunction.!" "$RED"
     fi
 
     echo ""
@@ -1604,14 +1643,14 @@ rewrite_block() {
         if uboot_write_aarch64 "$mtdFile"; then
           print_message "The section has been successfully overwritten" "$GREEN"
         else
-          print_message "Error during overwrite U-Boot" "$RED"
+          print_message "Error during overwriting U-Boot" "$RED"
           error_occurred=1
         fi
       else
         if perform_dd "$mtdFile" "/dev/mtdblock$part"; then
           print_message "The section has been successfully overwritten" "$GREEN"
         else
-          print_message "Error rewriting the section" "$RED"
+          print_message "Error rewriting the partition" "$RED"
           error_occurred=1
         fi
       fi
