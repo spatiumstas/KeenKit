@@ -16,7 +16,7 @@ CONFIG_FILE="$OPT_DIR/etc/$REPO.conf"
 STORAGE_DIR="/storage"
 FS_MOUNTED=false
 unset UPDATE_FILE
-SCRIPT_VERSION="2.10"
+SCRIPT_VERSION="2.10.1"
 MIN_RAM_SIZE="256"
 MIN_RAM_SIZE_AARCH64="512"
 DATE=$(date +%Y-%m-%d_%H-%M)
@@ -513,9 +513,28 @@ copy_dual_config() {
 }
 
 change_boot_slot() {
-  rci_parse "copy proc:/dual_image/boot_active proc:/dual_image/boot_backup" >/dev/null 2>&1 || return 1
-  rci_parse "copy proc:/dual_image/boot_fails proc:/dual_image/boot_active" >/dev/null 2>&1 || return 1
-  rci_parse "copy proc:/dual_image/boot_fails proc:/dual_image/commit" >/dev/null 2>&1 || return 1
+  local new_slot="$1"
+  local current_slot="$2"
+  local update_mode="$3"
+
+  if [ -z "$new_slot" ] || [ -z "$current_slot" ]; then
+    print_message "Неизвестные значения слотов (current: $current_slot, new: $new_slot)" "$RED"
+    return 1
+  fi
+
+  if ! echo "$new_slot" | grep -qE '^[0-9]+$'; then
+    print_message "Некорректный новый слот: $new_slot" "$RED"
+    return 1
+  fi
+
+  if [ -n "$update_mode" ]; then
+    echo 0 >/proc/dual_image/boot_active || return 1
+  else
+    echo "$new_slot" >/proc/dual_image/boot_active || return 1
+  fi
+  echo "$current_slot" >/proc/dual_image/boot_backup || true
+  echo 0 >/proc/dual_image/boot_fails || true
+  echo 0 >/proc/dual_image/commit || true
 
   return 0
 }
@@ -544,7 +563,7 @@ switch_boot_slot() {
 
   print_message "Переключаю слот $current_slot на $new_slot" "$CYAN"
 
-  if change_boot_slot; then
+  if change_boot_slot "$new_slot" "$current_slot"; then
     print_message "Слот успешно переключен на $new_slot. Для применения требуется перезагрузка." "$GREEN"
     read -p "Перезагрузить роутер? (y/n) " reboot_ans
     reboot_ans=$(echo "$reboot_ans" | tr -d ' \n\r')
@@ -1381,7 +1400,7 @@ update_firmware_dual() {
   fi
 
   print_message "Переключаюсь на $new_slot слот" "$CYAN"
-  if ! change_boot_slot; then
+  if ! change_boot_slot "$new_slot" "$current_slot" "update_mode"; then
     print_message "Ошибка при переключении слота на $new_slot." "$RED"
     return 1
   fi
