@@ -16,7 +16,7 @@ CONFIG_FILE="$OPT_DIR/etc/$REPO.conf"
 STORAGE_DIR="/storage"
 FS_MOUNTED=false
 unset UPDATE_FILE
-SCRIPT_VERSION="2.10"
+SCRIPT_VERSION="2.10.1"
 MIN_RAM_SIZE="256"
 MIN_RAM_SIZE_AARCH64="512"
 DATE=$(date +%Y-%m-%d_%H-%M)
@@ -478,7 +478,7 @@ copy_dual_config() {
   cfg_slot2=$(get_mtd_index_by_name "Config_2")
 
   if [ -z "$cfg_slot1" ] || [ -z "$cfg_slot2" ]; then
-    print_message "Sections Config_1/Config_2 not found; configuration cannot be copied." "$RED"
+    print_message "Sections Config_1/Config_2 not found, configuration cannot be copied." "$RED"
     return 1
   fi
 
@@ -508,14 +508,33 @@ copy_dual_config() {
     ;;
   esac
 
-  print_message "Copying configuration: Config_$current_slot → Config_$new_slot" "$CYAN"
+  print_message "Copying the configuration: Config_$current_slot → Config_$new_slot" "$CYAN"
   run_dd if="$src_dev" of="$dst_dev"
 }
 
 change_boot_slot() {
-  rci_parse "copy proc:/dual_image/boot_active proc:/dual_image/boot_backup" >/dev/null 2>&1 || return 1
-  rci_parse "copy proc:/dual_image/boot_fails proc:/dual_image/boot_active" >/dev/null 2>&1 || return 1
-  rci_parse "copy proc:/dual_image/boot_fails proc:/dual_image/commit" >/dev/null 2>&1 || return 1
+  local new_slot="$1"
+  local current_slot="$2"
+  local update_mode="$3"
+
+  if [ -z "$new_slot" ] || [ -z "$current_slot" ]; then
+    print_message "Unknown slot values (current: $current_slot, new: $new_slot)" "$RED"
+    return 1
+  fi
+
+  if ! echo "$new_slot" | grep -qE '^[0-9]+$'; then
+    print_message "Invalid new slot: $new_slot" "$RED"
+    return 1
+  fi
+
+  if [ -n "$update_mode" ]; then
+    echo 0 >/proc/dual_image/boot_active || return 1
+  else
+    echo "$new_slot" >/proc/dual_image/boot_active || return 1
+  fi
+  echo "$current_slot" >/proc/dual_image/boot_backup || true
+  echo 0 >/proc/dual_image/boot_fails || true
+  echo 0 >/proc/dual_image/commit || true
 
   return 0
 }
@@ -542,10 +561,10 @@ switch_boot_slot() {
     ;;
   esac
 
-  print_message "Switching slot $current_slot on $new_slot" "$CYAN"
+  print_message "Switching slots $current_slot on $new_slot" "$CYAN"
 
-  if change_boot_slot; then
-    print_message "Slot successfully switched to $new_slot. A restart is required to apply." "$GREEN"
+  if change_boot_slot "$new_slot" "$current_slot"; then
+    print_message "Slot successfully switched to $new_slot. A restart is required to apply the changes." "$GREEN"
     read -p "Restart the router? (y/n) " reboot_ans
     reboot_ans=$(echo "$reboot_ans" | tr -d ' \n\r')
     case "$reboot_ans" in
@@ -1376,12 +1395,12 @@ update_firmware_dual() {
   perform_dd "$firmware" "/dev/mtdblock$target_fw_slot" || return 1
 
   if ! copy_dual_config "$current_slot" "$new_slot"; then
-    print_message "Error copying configuration, slot will not be switched to $new_slot." "$RED"
+    print_message "Error copying configuration, the slot will not be switched to $new_slot." "$RED"
     return 1
   fi
 
   print_message "Switching to $new_slot slot" "$CYAN"
-  if ! change_boot_slot; then
+  if ! change_boot_slot "$new_slot" "$current_slot" "update_mode"; then
     print_message "Error switching slot to $new_slot." "$RED"
     return 1
   fi
@@ -1397,7 +1416,7 @@ update_firmware_block() {
     local ram_size=$(get_ram_size)
     if [ "$ram_size" -lt "$MIN_RAM_SIZE_AARCH64" ]; then
       print_message "Insufficient RAM ($ram_size MB)" "$RED"
-      read -p "An update via the bootloader is recommended. Continue? (y/n) " confirm
+      read -p "Updating via the bootloader is recommended. Continue? (y/n) " confirm
       confirm=$(echo "$confirm" | tr -d ' \n\r')
       case "$confirm" in
       y | Y) ;;
@@ -1464,7 +1483,7 @@ firmware_manual_update() {
     if [ "$update_rc" -ne 0 ]; then
       exit_function
     fi
-    print_message "Firmware successfully updated" "$GREEN"
+    print_message "Firmware updated successfully" "$GREEN"
     printf "${NC}"
     read -p "Delete update file? (y/n) " item_rc2
     item_rc2=$(echo "$item_rc2" | tr -d ' \n\r')
@@ -1561,7 +1580,7 @@ backup_entware() {
   packages_checker "tar libacl"
   select_drive "Select Storage Device:" || return 1
   backup_file="$selected_drive/$(get_architecture)_entware_backup_$DATE.tar.gz"
-  spinner_start "Copying"
+  spinner_start "Copying in progress"
   tar_output=$(tar cvzf "$backup_file" -C "$OPT_DIR" --exclude="$(basename "$backup_file")" . 2>&1)
   rc=$?
 
@@ -1582,7 +1601,7 @@ backup_entware() {
 
 rewrite_block() {
   get_host || return 1
-  select_drive "Select the drive with the file stored on it:" || return 1
+  select_drive "Select a drive with the file stored on it:" || return 1
   files=$(find_files "$selected_drive" "60k")
   count=$(echo "$files" | wc -l)
   if [ -z "$files" ]; then
@@ -1622,7 +1641,7 @@ rewrite_block() {
     fi
 
     echo ""
-    read -r -p "$(printf "Overwrite the section ${CYAN}mtd%s.%s${NC} Washim ${GREEN}%s${NC}? (y/n) " "$part" "$selected_mtd" "$mtdName")" item_rc1
+    read -r -p "$(printf "Overwrite the partition ${CYAN}mtd%s.%s${NC} Washim ${GREEN}%s${NC}? (y/n) " "$part" "$selected_mtd" "$mtdName")" item_rc1
     item_rc1=$(echo "$item_rc1" | tr -d ' \n\r')
     case "$item_rc1" in
     y | Y)
@@ -1641,7 +1660,7 @@ rewrite_block() {
         if perform_dd "$mtdFile" "/dev/mtdblock$part"; then
           print_message "The section has been successfully overwritten" "$GREEN"
         else
-          print_message "Error overwriting the section" "$RED"
+          print_message "Error rewriting the section" "$RED"
           error_occurred=1
         fi
       fi
